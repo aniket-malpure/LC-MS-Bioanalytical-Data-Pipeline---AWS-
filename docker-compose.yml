@@ -1,0 +1,98 @@
+version: "3.9"
+
+services:
+  # ── LC-MS Pipeline API ──────────────────────────────────────────────────
+  lcms-api:
+    build: .
+    container_name: lcms-api
+    ports:
+      - "8000:8000"
+    environment:
+      - AWS_REGION=${AWS_REGION:-us-east-1}
+      - LCMS_RAW_BUCKET=${LCMS_RAW_BUCKET:-lcms-raw-data}
+      - LCMS_PROCESSED_BUCKET=${LCMS_PROCESSED_BUCKET:-lcms-processed-data}
+      - LCMS_ARCHIVE_BUCKET=${LCMS_ARCHIVE_BUCKET:-lcms-archive}
+      - AWS_ACCESS_KEY_ID=${AWS_ACCESS_KEY_ID}
+      - AWS_SECRET_ACCESS_KEY=${AWS_SECRET_ACCESS_KEY}
+      - DB_HOST=postgres
+      - DB_PORT=5432
+      - DB_NAME=lcms_db
+      - DB_USER=lcms_user
+      - DB_PASSWORD=${DB_PASSWORD:-lcms_dev_pass}
+      - LIMS_BASE_URL=${LIMS_BASE_URL}
+      - LIMS_API_KEY=${LIMS_API_KEY}
+      - SDMS_BASE_URL=${SDMS_BASE_URL}
+      - SDMS_API_KEY=${SDMS_API_KEY}
+      - LOG_LEVEL=INFO
+      - ENVIRONMENT=production
+    volumes:
+      - instrument-output:/mnt/instrument-output:ro
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+
+  # ── PostgreSQL ──────────────────────────────────────────────────────────
+  postgres:
+    image: postgres:15-alpine
+    container_name: lcms-postgres
+    environment:
+      POSTGRES_DB: lcms_db
+      POSTGRES_USER: lcms_user
+      POSTGRES_PASSWORD: ${DB_PASSWORD:-lcms_dev_pass}
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+      - ./sql/schema.sql:/docker-entrypoint-initdb.d/01-schema.sql:ro
+    ports:
+      - "5432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U lcms_user -d lcms_db"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+
+  # ── Airflow (lightweight, LocalExecutor) ─────────────────────────────
+  airflow:
+    image: apache/airflow:2.8.1-python3.11
+    container_name: lcms-airflow
+    environment:
+      AIRFLOW__CORE__EXECUTOR: LocalExecutor
+      AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://lcms_user:${DB_PASSWORD:-lcms_dev_pass}@postgres:5432/lcms_db
+      AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+      AIRFLOW__WEBSERVER__EXPOSE_CONFIG: "true"
+      AIRFLOW_VAR_LCMS_WATCH_DIR: /mnt/instrument-output
+      AIRFLOW_VAR_LCMS_BATCH_SIZE: "10"
+      AWS_REGION: ${AWS_REGION:-us-east-1}
+      AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID}
+      AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY}
+    volumes:
+      - ./dags:/opt/airflow/dags
+      - ./src:/opt/airflow/src
+      - instrument-output:/mnt/instrument-output:ro
+    ports:
+      - "8080:8080"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    command: >
+      bash -c "airflow db migrate &&
+               airflow users create --username admin --firstname Admin
+                 --lastname User --role Admin --email admin@example.com
+                 --password admin &&
+               airflow webserver & airflow scheduler"
+    restart: unless-stopped
+
+volumes:
+  postgres-data:
+  instrument-output:
+    driver: local
+    driver_opts:
+      type: none
+      o: bind
+      device: ${INSTRUMENT_OUTPUT_DIR:-/tmp/lcms-instrument-output}
